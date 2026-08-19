@@ -1,0 +1,421 @@
+"""
+Game Character Pathfinding using A* Search Algorithm
+8-directional movement over a heterogeneous-terrain M x N grid.
+
+Terrain symbols and their default movement weights (multiplier applied to
+the step length):
+    '.'  Paved road / flat ground   1.0
+    'M'  Mud / swamp                3.0
+    'W'  Deep water / dense forest  5.0
+    'D'  Danger / enemy zone        8.0
+    'X'  Solid wall / obstacle      impassable
+
+Step length is 1.0 for an orthogonal move and sqrt(2) for a diagonal move,
+so e.g. a diagonal step into mud costs 3.0 * 1.414 = 4.242.
+
+Heuristic: octile distance scaled by the cheapest terrain weight on the map,
+which is admissible and consistent because no move can ever be cheaper.
+
+Usage:
+    python3 astar_pathfinding.py            # type the world in interactively
+    python3 astar_pathfinding.py map.txt    # read the world from a file
+    python3 astar_pathfinding.py --demo     # run the built-in example
+"""
+
+import heapq
+import math
+import sys
+from typing import Dict, List, Optional, Sequence, TextIO, Tuple
+
+SQRT2 = math.sqrt(2.0)
+
+WALL = 'X'
+
+# symbol -> (terrain name, default weight)
+TERRAIN_INFO: Dict[str, Tuple[str, float]] = {
+    '.': ("Paved road / flat ground", 1.0),
+    'M': ("Mud / swamp", 3.0),
+    'W': ("Deep water / dense forest", 5.0),
+    'D': ("Danger / enemy zone", 8.0),
+}
+
+DEFAULT_COSTS: Dict[str, float] = {s: w for s, (_, w) in TERRAIN_INFO.items()}
+DEFAULT_COSTS[WALL] = math.inf
+
+# Background terrain; every cell not named by the user stays this symbol.
+OPEN = '.'
+
+# The order the interactive prompt asks for feature cells, and the label used
+# for each. Later entries overwrite earlier ones on a clash.
+PLACEMENT_ORDER: Sequence[Tuple[str, str]] = (
+    (WALL, "obstacle / wall"),
+    ('M', "mud / swamp"),
+    ('W', "deep water / dense forest"),
+    ('D', "danger / enemy zone"),
+)
+
+# (dx, dy, step length) for the 8 actions.
+MOVES: Sequence[Tuple[int, int, float]] = (
+    (-1,  0, 1.0), (1,  0, 1.0), (0, -1, 1.0), (0,  1, 1.0),
+    (-1, -1, SQRT2), (-1, 1, SQRT2), (1, -1, SQRT2), (1, 1, SQRT2),
+)
+
+Cell = Tuple[int, int]
+
+
+class Grid:
+    """A 2D game world. Rows are indexed by x, columns by y."""
+
+    def __init__(self, rows: Sequence[str], costs: Optional[Dict[str, float]] = None):
+        self.costs = dict(costs) if costs else dict(DEFAULT_COSTS)
+        self.costs[WALL] = math.inf
+        self.rows = [list(r) for r in rows]
+        self.m = len(self.rows)
+        self.n = len(self.rows[0]) if self.m else 0
+        if not self.m or not self.n:
+            raise ValueError("grid is empty")
+        for i, r in enumerate(self.rows):
+            if len(r) != self.n:
+                raise ValueError(f"row {i} has {len(r)} cells, expected {self.n}")
+            for ch in r:
+                if ch not in self.costs:
+                    raise ValueError(
+                        f"unknown terrain symbol {ch!r}; expected one of "
+                        f"{''.join(sorted(self.costs))}"
+                    )
+        # Cheapest traversable terrain -- scales the heuristic so it stays
+        # admissible even when the user enters custom weights.
+        finite = [w for w in self.costs.values() if math.isfinite(w)]
+        self.min_weight = min(finite) if finite else 1.0
+
+    def in_bounds(self, cell: Cell) -> bool:
+        x, y = cell
+        return 0 <= x < self.m and 0 <= y < self.n
+
+    def weight(self, cell: Cell) -> float:
+        x, y = cell
+        return self.costs[self.rows[x][y]]
+
+    def passable(self, cell: Cell) -> bool:
+        return self.in_bounds(cell) and math.isfinite(self.weight(cell))
+
+    def neighbors(self, cell: Cell):
+        """Yield (neighbor, step_cost) for every legal action from `cell`."""
+        x, y = cell
+        for dx, dy, step in MOVES:
+            nxt = (x + dx, y + dy)
+            if not self.passable(nxt):
+                continue
+            if dx and dy:
+                # Diagonal: both orthogonally adjacent cells must be open,
+                # otherwise the character would slip through a corner.
+                if not (self.passable((x + dx, y)) and self.passable((x, y + dy))):
+                    continue
+            # Cost of a move = length of the step scaled by the terrain entered.
+            yield nxt, step * self.weight(nxt)
+
+
+def octile(a: Cell, b: Cell, scale: float = 1.0) -> float:
+    """h(n) = scale * [ max(dx, dy) + (sqrt(2) - 1) * min(dx, dy) ]."""
+    dx = abs(a[0] - b[0])
+    dy = abs(a[1] - b[1])
+    return scale * (max(dx, dy) + (SQRT2 - 1.0) * min(dx, dy))
+
+
+def astar(grid: Grid, start: Cell, goal: Cell) -> Tuple[Optional[List[Cell]], float, int]:
+    """Least-cost path from start to goal.
+
+    Returns (path, cost, expanded). `path` is None when the goal is
+    unreachable; `expanded` is the number of nodes popped from the frontier.
+    """
+    if not grid.passable(start):
+        raise ValueError(f"start {start} is out of bounds or impassable")
+    if not grid.passable(goal):
+        raise ValueError(f"goal {goal} is out of bounds or impassable")
+
+    w = grid.min_weight
+    g: Dict[Cell, float] = {start: 0.0}
+    parent: Dict[Cell, Optional[Cell]] = {start: None}
+    closed = set()
+    frontier: List[Tuple[float, float, Cell]] = [(octile(start, goal, w), 0.0, start)]
+    expanded = 0
+
+    while frontier:
+        _, gc, cur = heapq.heappop(frontier)
+        if cur in closed:
+            continue  # stale entry left over from a since-improved node
+        closed.add(cur)
+        expanded += 1
+
+        if cur == goal:
+            return reconstruct(parent, goal), gc, expanded
+
+        for nxt, step in grid.neighbors(cur):
+            if nxt in closed:
+                continue
+            tentative = gc + step
+            if tentative < g.get(nxt, math.inf):
+                g[nxt] = tentative
+                parent[nxt] = cur
+                heapq.heappush(frontier, (tentative + octile(nxt, goal, w), tentative, nxt))
+
+    return None, math.inf, expanded
+
+
+def reconstruct(parent: Dict[Cell, Optional[Cell]], goal: Cell) -> List[Cell]:
+    path = []
+    node: Optional[Cell] = goal
+    while node is not None:
+        path.append(node)
+        node = parent[node]
+    path.reverse()
+    return path
+
+
+def render(grid: Grid, path: Optional[List[Cell]], start: Cell, goal: Cell) -> str:
+    """Draw the world with the path marked '*', start 'S', goal 'G'."""
+    canvas = [row[:] for row in grid.rows]
+    for cell in path or []:
+        canvas[cell[0]][cell[1]] = '*'
+    canvas[start[0]][start[1]] = 'S'
+    canvas[goal[0]][goal[1]] = 'G'
+    return '\n'.join(''.join(r) for r in canvas)
+
+
+def report(grid: Grid, start: Cell, goal: Cell) -> None:
+    path, cost, expanded = astar(grid, start, goal)
+    if path is None:
+        print(f"\nNo path exists from {start} to {goal} (nodes expanded: {expanded}).")
+        return
+    print("\n" + render(grid, path, start, goal))
+    print(f"\nPath length   : {len(path)} cells")
+    print(f"Total cost    : {cost:.3f}")
+    print(f"Nodes expanded: {expanded}")
+    print("Route: " + " -> ".join(f"({x},{y})" for x, y in path))
+
+
+# ---------------------------------------------------------------- input ----
+
+def parse_costs_line(line: str) -> Dict[str, float]:
+    """Parse 'costs: .=1.0 M=3.0 W=5.0 D=8.0' into a weight table."""
+    costs = dict(DEFAULT_COSTS)
+    body = line.split(':', 1)[1] if ':' in line else line
+    for token in body.split():
+        symbol, _, value = token.partition('=')
+        if not value:
+            raise ValueError(f"bad cost entry {token!r}; use SYMBOL=WEIGHT")
+        if symbol == WALL:
+            raise ValueError(f"{WALL!r} is always impassable and has no weight")
+        weight = float(value)
+        if weight <= 0:
+            raise ValueError(f"weight for {symbol!r} must be positive")
+        costs[symbol] = weight
+    return costs
+
+
+def read_world(stream: TextIO) -> Tuple[Grid, Cell, Cell]:
+    """Read a world description:
+
+        costs: .=1.0 M=3.0 W=5.0 D=8.0      (optional first line)
+        M N
+        <M rows of N terrain symbols>
+        sx sy
+        gx gy
+
+    Blank lines and '#' comments are ignored.
+    """
+    lines = []
+    for raw in stream:
+        line = raw.split('#', 1)[0].rstrip('\n')
+        if line.strip():
+            lines.append(line)
+
+    if not lines:
+        raise ValueError("no input given")
+
+    idx = 0
+    costs = dict(DEFAULT_COSTS)
+    if lines[idx].lower().lstrip().startswith('costs'):
+        costs = parse_costs_line(lines[idx])
+        idx += 1
+
+    try:
+        m, n = (int(v) for v in lines[idx].split())
+    except ValueError:
+        raise ValueError(f"expected 'M N' on line {idx + 1}, got {lines[idx]!r}")
+    idx += 1
+
+    if len(lines) < idx + m:
+        raise ValueError(f"expected {m} grid rows, found {len(lines) - idx}")
+    rows = [line.strip() for line in lines[idx:idx + m]]
+    idx += m
+
+    grid = Grid(rows, costs)
+    if grid.n != n:
+        raise ValueError(f"declared width {n} but rows are {grid.n} wide")
+
+    # Start and goal default to the two opposite corners of the map.
+    start: Cell = (0, 0)
+    goal: Cell = (grid.m - 1, grid.n - 1)
+    remaining = lines[idx:]
+    if remaining:
+        if len(remaining) != 2:
+            raise ValueError("give either no start/goal lines, or exactly two")
+        start, goal = (tuple(int(v) for v in line.split()) for line in remaining)
+        if len(start) != 2 or len(goal) != 2:
+            raise ValueError("start and goal must each be two integers: x y")
+    return grid, start, goal
+
+
+def ask_count(prompt: str) -> int:
+    """Read a non-negative integer; an empty line means zero."""
+    while True:
+        raw = input(prompt).strip()
+        if not raw:
+            return 0
+        try:
+            value = int(raw)
+        except ValueError:
+            print("    please enter a whole number (or press Enter for none)")
+            continue
+        if value < 0:
+            print("    the count cannot be negative")
+            continue
+        return value
+
+
+def ask_cell_list(symbol: str, label: str, m: int, n: int) -> List[Cell]:
+    """Ask how many cells of one terrain there are, then for each coordinate."""
+    count = ask_count(f"\n  How many {label} ('{symbol}') cells? [0]: ")
+    cells: List[Cell] = []
+    i = 0
+    while i < count:
+        raw = input(f"    {label} {i + 1} of {count} (x y): ").strip()
+        try:
+            x, y = (int(v) for v in raw.split())
+        except ValueError:
+            print("      please enter two integers, e.g. '2 3'")
+            continue
+        if not (0 <= x < m and 0 <= y < n):
+            print(f"      ({x},{y}) is outside the {m}x{n} grid")
+            continue
+        if (x, y) in cells:
+            print(f"      ({x},{y}) is already {label} -- give another cell")
+            continue
+        cells.append((x, y))
+        i += 1
+    return cells
+
+
+def prompt_world() -> Tuple[Grid, Cell, Cell]:
+    """Interactive entry of the terrain weights and the map."""
+    print("=== Game Character Pathfinding (A*) ===\n")
+    print("Terrain symbols:")
+    for symbol, (name, default) in TERRAIN_INFO.items():
+        print(f"  {symbol}  {name:<28} default weight {default}")
+    print(f"  {WALL}  Solid wall / obstacle        impassable\n")
+
+    costs = dict(DEFAULT_COSTS)
+    if input("Enter custom terrain costs? [y/N]: ").strip().lower().startswith('y'):
+        for symbol, (name, default) in TERRAIN_INFO.items():
+            while True:
+                raw = input(f"  cost of {name} ('{symbol}') [{default}]: ").strip()
+                if not raw:
+                    break
+                try:
+                    value = float(raw)
+                    if value <= 0:
+                        raise ValueError
+                    costs[symbol] = value
+                    break
+                except ValueError:
+                    print("    please enter a positive number")
+
+    while True:
+        try:
+            m, n = (int(v) for v in input("\nGrid size (M N): ").split())
+            if m <= 0 or n <= 0:
+                raise ValueError
+            break
+        except ValueError:
+            print("  please enter two positive integers, e.g. '10 10'")
+
+    canvas = [[OPEN] * n for _ in range(m)]
+    print(f"\nEvery cell starts as '{OPEN}'. Now list the special cells "
+          f"(x = row 0..{m - 1}, y = column 0..{n - 1}).")
+    for symbol, label in PLACEMENT_ORDER:
+        for x, y in ask_cell_list(symbol, label, m, n):
+            previous = canvas[x][y]
+            if previous != OPEN and previous != symbol:
+                print(f"    note: ({x},{y}) was '{previous}', now '{symbol}'")
+            canvas[x][y] = symbol
+
+    grid = Grid([''.join(row) for row in canvas], costs)
+    print("\nMap:")
+    print('\n'.join(''.join(row) for row in canvas))
+
+    def ask_cell(label: str, default: Cell) -> Cell:
+        while True:
+            raw = input(f"{label} (x y) [{default[0]} {default[1]}]: ").strip()
+            if not raw:
+                cell = default
+            else:
+                try:
+                    x, y = (int(v) for v in raw.split())
+                except ValueError:
+                    print("  please enter two integers, e.g. '0 0'")
+                    continue
+                cell = (x, y)
+            if not grid.in_bounds(cell):
+                print(f"  {cell} is outside the {m}x{n} grid")
+            elif not grid.passable(cell):
+                print(f"  {cell} is a wall -- pick a traversable cell")
+            else:
+                return cell
+
+    print("\nPress Enter to walk from the top-left corner to the bottom-right.")
+    return (grid,
+            ask_cell("Start position", (0, 0)),
+            ask_cell("Goal position", (grid.m - 1, grid.n - 1)))
+
+
+DEMO = """\
+costs: .=1.0 M=3.0 W=5.0 D=8.0
+10 10
+..........
+..XXXX.MM.
+..X..X.MM.
+..X..XWWW.
+..X...WWW.
+.DDX..WW..
+.DDX......
+..XXXXXX..
+..........
+..........
+0 0
+9 9
+"""
+
+
+def main(argv: List[str]) -> int:
+    try:
+        if len(argv) > 1 and argv[1] == '--demo':
+            import io
+            grid, start, goal = read_world(io.StringIO(DEMO))
+        elif len(argv) > 1:
+            with open(argv[1]) as fh:
+                grid, start, goal = read_world(fh)
+        elif sys.stdin.isatty():
+            grid, start, goal = prompt_world()
+        else:
+            grid, start, goal = read_world(sys.stdin)
+    except (ValueError, OSError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+
+    report(grid, start, goal)
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv))
